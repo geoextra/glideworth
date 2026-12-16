@@ -63,9 +63,13 @@ COPY brand brand
 COPY packages packages
 COPY apps apps
 # core -> importers, email -> billing -> cloud -> api (topological order), then the web bundle. Type-checking
-# the web app is CI's job (`pnpm typecheck`); the image build only needs the bundle.
-RUN pnpm --filter @glideworth/core --filter @glideworth/importers --filter @glideworth/email \
-      --filter @glideworth/billing --filter @glideworth/cloud --filter @glideworth/api build \
+# is CI's job (`pnpm typecheck`); the image build compiles workspace packages sequentially to bound peak
+# memory and emits `apps/api` with `--noCheck` (avoiding >4 GB type-checker memory on remote builders,
+# matching `vite build` for the web app).
+RUN pnpm --workspace-concurrency=1 --filter @glideworth/core --filter @glideworth/importers \
+      --filter @glideworth/email --filter @glideworth/billing --filter @glideworth/cloud build \
+ && pnpm --filter @glideworth/api exec tsc -p tsconfig.build.json --noCheck \
+ && pnpm --filter @glideworth/api exec node scripts/copy-migrations.mjs \
  && pnpm --filter @glideworth/web exec vite build \
  && printf '%s' "$VITE_PUBLIC_POSTHOG_HOST" > /repo/posthog-host
 # Hosted image only: upload the web bundle's source maps to PostHog Error Tracking, so browser stack traces show
