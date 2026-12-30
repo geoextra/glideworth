@@ -23,7 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChartPrefs } from "../src/components/charts/chart-prefs";
 import { periodAge } from "../src/features/results/model";
 import { dashboardVerdict, resultsVerdict } from "../src/features/results/verdict";
-import { unpaidLoans } from "@glideworth/core";
+import { financesPosition, unpaidLoans } from "@glideworth/core";
 import { makeFormatter, type Workspace } from "../src/lib/workspace";
 
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
@@ -79,7 +79,7 @@ function mount(v: "simple" | "detailed", d = doc, p?: Plan, r?: ProjectionResult
   analysis = {
     plan: pl,
     doc: d,
-    input: undefined,
+    input: buildSimulationInput(d, pl.id),
     result: r ?? run(d, pl),
     isLoading: false,
     error: null,
@@ -225,6 +225,7 @@ describe("the dashboard verdict", () => {
 describe("Dashboard in Simple view", () => {
   it("shows the verdict, three plain tiles, one line, two next steps and the kept cards", async () => {
     await mount("simple");
+    expect(screen.getByRole("button", { name: "Compare options" })).toBeTruthy();
     expect(screen.getByRole("region", { name: "In short" }).textContent).toContain(
       "You can stop working in",
     );
@@ -296,10 +297,14 @@ describe("Dashboard in Simple view", () => {
     ["UAE", createUaeSampleDocument()],
   ])("reads in the %s household's own currency", async (_name, d) => {
     await mount("simple", d);
-    const { currentNetWorth } = await import("../src/features/dashboard/dashboard-view");
     const pl = d.plans.find((x) => x.isMain) ?? d.plans[0]!;
     const tile = screen.getByText("What you have now").parentElement!;
-    expect(tile.textContent).toContain(fmt(d).money(currentNetWorth(d, pl).netWorth, true));
+    expect(tile.textContent).toContain(
+      fmt(d).money(
+        financesPosition(d.finances, d.household, pl.assumptions.fxRates).netWorth,
+        true,
+      ),
+    );
     expect(screen.getByRole("region", { name: "In short" }).textContent).toMatch(
       /You can stop working in \d{4}|Your money runs short in \d{4}|Every year's spending is covered/,
     );
@@ -309,6 +314,7 @@ describe("Dashboard in Simple view", () => {
 describe("Dashboard in Detailed view is unchanged", () => {
   it("keeps every tile, the bar chart, Coast FI line, every card and Customise", async () => {
     await mount("detailed");
+    expect(screen.getByRole("button", { name: "Compare options" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "In short" })).toBeNull();
     for (const label of [
       "Net worth today",

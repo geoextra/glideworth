@@ -1,4 +1,9 @@
-import type { GlideworthDocument, ProgressSnapshot } from "@glideworth/core";
+import {
+  dailySnapshots,
+  financesPosition,
+  type GlideworthDocument,
+  type ProgressSnapshot,
+} from "@glideworth/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { applyHistoryPlan } from "@glideworth/importers";
 import { Camera, Download, Pencil, Plus, Trash2, Upload, Wallet } from "lucide-react";
@@ -30,7 +35,6 @@ import { Table, TBody, TD, TH, THead, TR } from "../../components/ui/table";
 import { api } from "../../lib/api";
 import { isDemo } from "../../lib/demo";
 import { formatDay, formatMoney, formatSigned } from "../../lib/format";
-import { conv as toToday } from "../../lib/money";
 import type { Workspace } from "../../lib/workspace";
 import { useFormat, useProjection } from "../../lib/workspace";
 import { driftSentence, storedTotalDrift } from "../dashboard/dashboard-view";
@@ -43,7 +47,8 @@ import {
   type HistoryImportRequest,
 } from "./history-import-dialog";
 import {
-  deflatorFor,
+  type BalanceUpdate,
+  recordedHistory,
   projectionPoints,
   RANGES,
   type RangeId,
@@ -51,8 +56,9 @@ import {
   type SnapshotDraft,
   snapshotFromFinances,
   todayIso,
+  withBalances,
 } from "./progress-model";
-import { type BalanceUpdate, UpdateBalancesSheet } from "./update-balances-sheet";
+import { UpdateBalancesSheet } from "./update-balances-sheet";
 
 function useSnapshotActions() {
   const qc = useQueryClient();
@@ -61,13 +67,14 @@ function useSnapshotActions() {
   const live = workspace?.source === "api" && !!hh;
   const local = (fn: (list: ProgressSnapshot[]) => ProgressSnapshot[]) =>
     qc.setQueryData<Workspace>(["workspace"], (ws) =>
-      ws ? { ...ws, doc: { ...ws.doc, progress: fn(ws.doc.progress) } } : ws,
+      ws ? { ...ws, doc: { ...ws.doc, progress: dailySnapshots(fn(ws.doc.progress)) } } : ws,
     );
   const refresh = () => qc.invalidateQueries({ queryKey: ["workspace"] });
   const toSnap = (d: SnapshotDraft, id?: string): ProgressSnapshot => ({
     ...d,
     id: id ?? d.id ?? `snap-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     householdId: hh ?? "local",
+    createdAt: new Date().toISOString(),
   });
   return {
     live,
@@ -110,29 +117,22 @@ function useSnapshotActions() {
         return;
       }
       // Offline sample: apply to this session's workspace and record the snapshot locally.
-      const acc = new Map(u.accounts.map((a) => [a.accountId, a.balance]));
-      const ast = new Map(u.realAssets.map((a) => [a.assetId, a.currentValue]));
-      const dbt = new Map(u.debts.map((d) => [d.debtId, d.balance]));
-      const finances = {
-        ...doc.finances,
-        ...(u.asOf ? { asOf: u.asOf } : {}),
-        accounts: doc.finances.accounts.map((a) =>
-          acc.has(a.id) ? { ...a, balance: acc.get(a.id)! } : a,
-        ),
-        realAssets: doc.finances.realAssets.map((a) =>
-          ast.has(a.id) ? { ...a, currentValue: ast.get(a.id)! } : a,
-        ),
-        debts: doc.finances.debts.map((d) =>
-          dbt.has(d.id) ? { ...d, balance: dbt.get(d.id)! } : d,
-        ),
-      };
+      const finances = withBalances(doc.finances, u);
       const snap = {
         ...snapshotFromFinances({ ...doc, finances }, todayIso()),
+        source: "auto" as const,
         ...(u.note ? { note: u.note } : {}),
       };
       qc.setQueryData<Workspace>(["workspace"], (ws) =>
         ws
-          ? { ...ws, doc: { ...ws.doc, finances, progress: [...ws.doc.progress, toSnap(snap)] } }
+          ? {
+              ...ws,
+              doc: {
+                ...ws.doc,
+                finances,
+                progress: dailySnapshots([...ws.doc.progress, toSnap(snap)]),
+              },
+            }
           : ws,
       );
     },
@@ -294,7 +294,7 @@ function SnapshotDialog({
 type Series = "netWorth" | "assetsLiabilities" | "account";
 
 export function ProgressView() {
-  const { doc, plan, workspace, basis, index } = useAnalysis();
+  const { doc, plan, workspace, index } = useAnalysis();
   const f = useFormat();
   const actions = useSnapshotActions();
   const [range, setRange] = useState<RangeId>("all");
@@ -310,29 +310,25 @@ export function ProgressView() {
   const overlayId = overlayPlan || plan?.id;
   const overlay = useProjection(overlayId);
   const proj = overlay.data?.result;
-  const deflate = useMemo(() => deflatorFor(proj), [proj]);
-  const conv = useCallback(
-    (date: string, v: number) => toToday({ priceIndex: deflate(date) }, v, basis, "stock"),
-    [basis, deflate],
-  );
-
   const snaps = useMemo(
-    () => [...(doc?.progress ?? [])].sort((a, b) => a.date.localeCompare(b.date)),
+    () => dailySnapshots(doc?.progress ?? []).sort((a, b) => a.date.localeCompare(b.date)),
     [doc],
   );
+  const chartSnaps = useMemo(() => (doc ? recordedHistory(doc) : []), [doc]);
   const latest = snaps.at(-1);
   const from = latest ? rangeStart(range, latest.date) : null;
-  const shown = snaps.filter((s) => !from || s.date >= from);
+  const shown = chartSnaps.filter((s) => !from || s.date >= from);
   const accountIds = [...new Set(snaps.flatMap((s) => s.accounts.map((a) => a.accountId)))];
   const acct = account || accountIds[0] || "";
   const first = shown[0];
-  const change =
-    first && latest ? conv(latest.date, latest.netWorth) - conv(first.date, first.netWorth) : 0;
+  const change = first && latest ? latest.netWorth - first.netWorth : 0;
   const drifted = doc
-    ? shown.flatMap((s) => {
-        const drift = storedTotalDrift(doc, s, plan);
-        return drift ? [{ snap: s, drift }] : [];
-      })
+    ? snaps
+        .filter((s) => !from || s.date >= from)
+        .flatMap((s) => {
+          const drift = storedTotalDrift(doc, s, plan);
+          return drift ? [{ snap: s, drift }] : [];
+        })
     : [];
 
   const run = async (p: Promise<void>) => {
@@ -351,7 +347,7 @@ export function ProgressView() {
       const pts = (pick: (s: ProgressSnapshot) => number | null) =>
         shown.map((s) => {
           const v = pick(s);
-          return [s.date, v === null ? null : conv(s.date, v)];
+          return [s.date, v];
         });
       const series: object[] = [];
       if (view === "netWorth") {
@@ -368,13 +364,13 @@ export function ProgressView() {
         if (proj) {
           const lo = from ?? first?.date ?? "0000";
           const hi = latest ? latest.date : "9999";
-          const startFin = doc?.plans.find((x) => x.id === overlayId)?.startingConditions;
+          const overlayPlan = doc?.plans.find((x) => x.id === overlayId);
+          const startFin = overlayPlan?.startingConditions;
           const fin = startFin?.kind === "snapshot" ? startFin.finances : doc?.finances;
-          const startNw = fin
-            ? fin.accounts.reduce((a, x) => a + x.balance, 0) +
-              fin.realAssets.reduce((a, r) => a + r.currentValue - (r.loan?.balance ?? 0), 0) -
-              fin.debts.reduce((a, d) => a + d.balance, 0)
-            : null;
+          const startNw =
+            doc && fin
+              ? financesPosition(fin, doc.household, overlayPlan?.assumptions.fxRates).netWorth
+              : null;
           const pp = [
             ...(startNw !== null
               ? [{ date: `${proj.meta.startMonth}-01`, nominal: startNw, priceIndex: 1 }]
@@ -384,7 +380,7 @@ export function ProgressView() {
           series.push({
             name: `Projected (${overlay.data?.result.meta.planId === plan?.id ? plan?.name : (doc?.plans.find((x) => x.id === overlayId)?.name ?? "plan")})`,
             type: "line",
-            data: pp.map((p) => [p.date, toToday(p, p.nominal, basis, "stock")]),
+            data: pp.map((p) => [p.date, p.nominal]),
             color: t.ink3,
             lineStyle: { width: 1.5, type: "dashed" },
             symbol: "none",
@@ -467,23 +463,7 @@ export function ProgressView() {
         series,
       };
     },
-    [
-      shown,
-      view,
-      proj,
-      from,
-      first,
-      latest,
-      basis,
-      conv,
-      f,
-      acct,
-      index,
-      overlay.data,
-      plan,
-      doc,
-      overlayId,
-    ],
+    [shown, view, proj, from, first, latest, f, acct, index, overlay.data, plan, doc, overlayId],
   );
 
   return (
@@ -562,9 +542,9 @@ export function ProgressView() {
         <>
           {latest ? (
             <SimpleLead
-              headline={`You were worth ${f.money(conv(latest.date, latest.netWorth), true)} on ${formatDay(latest.date, f.locale)}.`}
+              headline={`You were worth ${f.money(latest.netWorth, true)} on ${formatDay(latest.date, f.locale)}.`}
               detail={
-                first && first !== latest
+                first && first.date !== latest.date
                   ? `${change >= 0 ? "Up" : "Down"} ${f.money(Math.abs(change), true)} since ${formatDay(first.date, f.locale)}. The dashed line is what your plan expected.`
                   : "Record your net worth again later to see how it changes against your plan."
               }
@@ -574,7 +554,7 @@ export function ProgressView() {
             <div className="grid grid-cols-2 gap-x-4 sm:gap-x-6 gap-y-4 rounded-[var(--radius-card)] border border-border bg-surface px-5 py-4 shadow-card md:grid-cols-4">
               <Stat
                 label="Latest net worth"
-                value={latest ? f.money(conv(latest.date, latest.netWorth), true) : "—"}
+                value={latest ? f.money(latest.netWorth, true) : "—"}
                 sub={latest ? formatDay(latest.date, f.locale) : undefined}
               />
               <Stat
@@ -590,8 +570,8 @@ export function ProgressView() {
               />
               <Stat
                 label="Values in"
-                value={basis === "real" ? "Today's" : "Actual"}
-                sub={basis === "real" ? "This month's prices, by plan inflation" : "As recorded"}
+                value={doc?.household.currency ?? f.currency}
+                sub="Nominal, as recorded"
               />
             </div>
           ) : null}
@@ -702,8 +682,7 @@ export function ProgressView() {
           snaps={shown}
           index={index}
           locale={f.locale}
-          currency={f.currency}
-          conv={conv}
+          currency={doc?.household.currency ?? f.currency}
         />
       ) : null}
 

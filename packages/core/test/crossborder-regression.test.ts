@@ -76,6 +76,17 @@
  * the Plan 5 student loan threshold is £26,025; and in Scotland the starter and basic limits are
  * £4,106 and £17,547 with separate property rates (draft Scottish Rate Resolution 2027-28). The
  * outputs were not diffed line by line; the vectors for each change are in tax-uk.test.ts.
+ *
+ * Re-baselined 2026-12-21 for the Netherlands 2027 table: the Dutch sample, NL-single and NL-couple
+ * hashes changed. The corpus plans start in 2026 with the price index at 1, so the 2026 tax lines
+ * use the same 2026 table as before; from 2027 the Dutch lines follow the Belastingdienst's
+ * published 2027 figures (voorlopige aanslag 2027: box 1, credits, box 2 23.5% / 29%, box 3
+ * 60,280 and 1.27% / 6.38% / 2.85%, bijdrage Zvw 5.02%) instead of 2026 indexed, and later years
+ * index the 2027 table from 2027. All three also carry the added cited sources.
+ *
+ * Re-baselined 2026-12-28 for the Netherlands: the Dutch sample, NL-single and NL-couple changed in
+ * wording only (the cited Staatsblad 2026, 488 and the simplification that names it); no figure in
+ * data/nl.ts changed.
  */
 import { describe, expect, it } from "vitest";
 import { simulate } from "../src/engine/simulate.js";
@@ -103,7 +114,7 @@ const BEFORE: Record<string, string> = {
   // Re-recorded when the sample's State Pension moved from 67 to 68 (Sam is born 1978; Pensions Act 2007).
   "sample-uk:uk-plan-main": "557874701927927f",
   "sample-de:de-plan-main": "601a96a5196b9a75",
-  "sample-nl:nl-plan-main": "6e22177ea3421a1b",
+  "sample-nl:nl-plan-main": "0b9fd2c0e067e181",
   "GB-ENG-single": "579914c459738f0e",
   // Re-recorded 2026-12-08: Class 1 NI stops in the month of State Pension age (SSCBA 1992 s.6(3)).
   // Partner b reaches 67 in September 2037; the first difference is b's 2037 Class 1 line (8 months
@@ -132,8 +143,8 @@ const BEFORE: Record<string, string> = {
   // age table and single-parent cap, and the cited sources.
   "DE-single": "f118330020e98e77",
   "DE-couple": "aeb65ae5604253c5",
-  "NL-single": "af255b1ea7542d6a",
-  "NL-couple": "484b4330e92cb1f7",
+  "NL-single": "f6f83a0719bd3a39",
+  "NL-couple": "f282255e918ac197",
   "FR-single": "cd5659994911569a",
   "FR-couple": "5b4c2096a51a3161",
   // Spain re-recorded 2026-11-19: the art. 20 work-income reduction is measured before the 2,000
@@ -146,8 +157,10 @@ const BEFORE: Record<string, string> = {
   // applies only to capital income above the threshold, and tax amounts are frozen through 2027.
   "IL-single": "acb5e42171ecf6b9",
   "IL-couple": "31598381a3a918e3",
-  "IE-single": "c860b7896a3b383e",
-  "IE-couple": "3044ebdc5515712d",
+  // Ireland re-recorded 2026-12-28: wording only (the 2027 table's label, the cited Finance
+  // (No. 2) Bill 2026 as passed, and the first simplification); no figure in data/ie.ts changed.
+  "IE-single": "8132e1772302c812",
+  "IE-couple": "938fdd3346e51c31",
   // Re-recorded 2026-11-19: ACC levy 1.83% to 160,244 for 2027-28, amounts kept nominal through
   // 2027-28, and the cited sources.
   "NZ-single": "bb4d47269aa52cb8",

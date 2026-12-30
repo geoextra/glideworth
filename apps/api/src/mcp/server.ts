@@ -10,16 +10,20 @@
  */
 import {
   type Actor,
+  financesPosition,
+  type FinancesPosition,
   financialIndependence,
+  fxRateTo,
   GoalSeekRequest,
   type MonteCarloResult,
+  type ProjectionResult,
   PatchOp,
 } from "@glideworth/core";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { allows, type Principal, type Scope } from "../auth.js";
 import { ApiError, describeError } from "../errors.js";
-import { fxRateTo, householdTotals } from "../fx.js";
+import { summarise, widgetOf } from "../jobs/kinds.js";
 import { findUnsafeInput } from "../security.js";
 import {
   BalanceHistoryImportBody,
@@ -32,14 +36,10 @@ import type { JobView } from "../services/jobs.js";
 import type { Services } from "../services.js";
 import {
   compactAttribution,
-  compactMonteCarlo,
-  compactOptimise,
   compactPlan,
   compactProjection,
-  compactSolver,
-  compactRothPlan,
-  compactStrategies,
   compactYearNarrative,
+  type Detail,
   outcomeOf,
   planViewContext,
   roundMoney,
@@ -60,7 +60,7 @@ import {
 
 export interface McpContext {
   services: Services;
-  /** Opt in to the original automatic calculation templates. */
+  /** Opt in to the original automatic calculation and proposal templates. */
   automaticWidgets?: boolean;
   /** Scopes of the caller's key (stdio: derived from the allow-writes flag). */
   scopes: Scope[];
@@ -76,28 +76,10 @@ export interface McpContext {
   webUrl?: string | null | undefined;
 }
 
-/** Solver jobs that have an answer widget (solve; its goal-seek kind has none). */
-const WIDGET_SOLVER_KINDS = new Set([
-  "max-spending",
-  "earliest-retirement",
-  "required-savings",
-  "required-portfolio",
-  "safe-withdrawal-rate",
-]);
-
-const SOLVER_KINDS = new Set([
-  "max-spending",
-  "earliest-retirement",
-  "required-savings",
-  "required-portfolio",
-  "safe-withdrawal-rate",
-  "goal-seek",
-]);
-
 export const SERVER_INSTRUCTIONS = [
   "START: get_plan_summary. MAJOR currency units, event currency overrides household. Rates are fractions. Real = today's money.",
   "Use preview_scenarios or preview_changes, then propose_change_set, show diff and outcomes, apply_change_set only after approval. For household edits use preview_household_change before apply_household_change. Balance updates and imports write directly.",
-  "Calculate quietly. For one final interactive view call display_result once. Use get_job for run_monte_carlo and solver jobs. See glideworth://docs/guide for simulate_plan, compare_plans, audit_plan and explain_year.",
+  "Default to chat for answers, approvals and confirmations. Only use display_result once if a final chart or interactive comparison helps. For jobs, wait for success via get_job. See glideworth://docs/guide for run_monte_carlo, simulate_plan, compare_plans, audit_plan and explain_year.",
   "Estimates only, not financial, tax or investment advice. Say so before a user acts on results.",
 ].join("\n");
 
@@ -113,6 +95,9 @@ const DISPLAY_SOURCES = [
 const asText = (value: unknown) => ({
   content: [{ type: "text" as const, text: JSON.stringify(value) }],
 });
+/** Currencies the totals leave out because no rate converts them (omitted when there are none). */
+const missingRates = (p: FinancesPosition) =>
+  p.unpriced.length ? { missingFxRates: p.unpriced.map((u) => u.currency) } : {};
 /** What an agent should do next, by error code: errors that say how to recover get recovered from. */
 const HINTS: Record<string, string> = {
   NOT_FOUND:
@@ -298,11 +283,13 @@ export function createMcpServer(ctx: McpContext): McpServer {
     cfg: { title: string; description: string; input: S; hint: Hint },
     handler: (args: z.infer<z.ZodObject<S>>, extra: Extra) => unknown | Promise<unknown>,
   ) {
-    const automatic =
-      ctx.automaticWidgets ||
-      ["propose_change_set", "propose_revert", "display_result"].includes(name);
+    // Hosts choose a template from tools/list before they know the result. Keep chat edits
+    // template-free even when the same tool can advance an already open widget.
+    const automatic = ctx.automaticWidgets === true || name === "display_result";
     const meta = widgetToolMeta(name, automatic);
-    const inView = ["get_job", "preview_changes", "explain_year"].includes(name);
+    const inView = ["get_job", "preview_changes", "explain_year", "propose_change_set"].includes(
+      name,
+    );
     if (
       (cfg.hint.readOnly || name === "compare_plans") &&
       DISPLAY_SOURCES.some((source) => source === name)
@@ -439,6 +426,16 @@ export function createMcpServer(ctx: McpContext): McpServer {
       .default(false)
       .describe("Also set current balances from values dated today."),
   };
+  const includeAnnualTax = z
+    .boolean()
+    .default(false)
+    .describe("Include annualTaxNominal as [year, nominal tax in household currency] pairs.");
+  const annualTax = (result: ProjectionResult) =>
+    result.periods.map((p) => [p.year, roundMoney(p.taxes.total)]);
+  const taxSeries = (results: { before: ProjectionResult; after: ProjectionResult }) => ({
+    before: annualTax(results.before),
+    after: annualTax(results.after),
+  });
   const compactHistory = (r: BalanceHistoryImportResult) => ({
     applied: r.applied,
     mode: r.mode,
@@ -509,9 +506,12 @@ export function createMcpServer(ctx: McpContext): McpServer {
     }
   }
 
-  const jobOut = (job: JobView, finished: (result: unknown) => unknown) => {
+  const jobOut = (job: JobView, detail: Detail = "summary") => {
     if (job.status === "succeeded") {
-      const body = finished(services.jobs.result(job.id)) as Record<string, unknown>;
+      const body = summarise(job.kind, services.jobs.result(job.id), detail) as Record<
+        string,
+        unknown
+      >;
       // A solver result has its own `status` (converged / max-evaluations...): keep it, as `solverStatus`.
       const { status: solverStatus, ...rest } = body;
       return {
@@ -528,19 +528,18 @@ export function createMcpServer(ctx: McpContext): McpServer {
       jobId: job.id,
       status: job.status,
       progress: Math.round(job.progress * 100) / 100,
-      hint: "Not finished yet: call get_job with this jobId (or cancel_job).",
+      hint: `Not finished yet: call get_job with this jobId${detail === "full" ? ' and detail "full"' : ""} (or cancel_job).`,
     };
   };
 
   /**
    * A Monte Carlo or solver job's text with its widget: the outcome or answer once finished, pending while it
-   * runs. Other jobs, and failed ones, have none. `text` is jobOut's result for the job.
+   * runs only in legacy automatic mode. Other jobs, and failed ones, have none. `text` is jobOut's result for the job.
    */
   const jobWidget = (job: JobView, text: unknown) => {
-    const of =
-      job.kind === "monte-carlo" ? "outcome" : WIDGET_SOLVER_KINDS.has(job.kind) ? "answer" : null;
+    const of = widgetOf(job.kind);
     if (!of) return text;
-    if (job.status === "queued" || job.status === "running")
+    if (ctx.automaticWidgets && (job.status === "queued" || job.status === "running"))
       return withWidget(text, () => widgetBuilders.pending(widgetEnv, job.planId, job.id, of));
     if (job.status !== "succeeded") return text;
     return withWidget(text, () => {
@@ -618,7 +617,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
               if (v) out[`${k}InBase`] = roundMoney(v * r);
           return out;
         };
-        const totals = householdTotals(f, base);
+        const totals = financesPosition(f, rec.household);
         const keep = (i: { archived?: boolean }) => includeArchived || !i.archived;
         const archived = (i: { archived?: boolean }) => (i.archived ? { archived: true } : {});
         const accounts = f.accounts.filter(keep);
@@ -684,7 +683,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
                 })),
               }
             : {}),
-          ...(totals.missingFxRates.length ? { missingFxRates: totals.missingFxRates } : {}),
+          ...missingRates(totals),
         };
       },
     );
@@ -936,7 +935,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       {
         title: "Preview a balance-history import (dry run)",
         description:
-          "Dry run of past balances per account from a spreadsheet (pasted cells, CSV, TSV) or mapped rows: matches columns to accounts/assets/loans/debts (parse.columns, with confidence), flags problem cells by reference and returns what merge or replace would add, update and remove. Writes nothing. Show the user the changes, then apply_balance_history_import with the same arguments.",
+          "Enter nominal balances in each account’s own currency, never converted to base. Dry run of past balances per account from a spreadsheet (pasted cells, CSV, TSV) or mapped rows: matches columns to accounts/assets/loans/debts (parse.columns, with confidence), flags problem cells by reference and returns what merge or replace would add, update and remove. Writes nothing. Show the user the changes, then apply_balance_history_import with the same arguments.",
         input: historyInput,
         hint: { readOnly: true },
       },
@@ -997,7 +996,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
           outcome = { error: forAssistant(describeError(err)) };
         }
         const f = hh.finances;
-        const totals = householdTotals(f, hh.household.currency);
+        const totals = financesPosition(f, hh.household);
         return {
           plan: compactPlan(plan, planViewContext(hh)),
           finances: {
@@ -1008,7 +1007,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
             realAssets: roundMoney(totals.realAssets),
             liabilities: roundMoney(totals.liabilities),
             netWorth: roundMoney(totals.netWorth),
-            ...(totals.missingFxRates.length ? { missingFxRates: totals.missingFxRates } : {}),
+            ...missingRates(totals),
             note: "Today's money in the household currency (foreign items converted with the FX rates). Account-level detail: get_household.",
           },
           outcome,
@@ -1116,7 +1115,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
           actor,
         );
         const done = await awaitJob(job, wait, extra);
-        const text = jobOut(done, (r) => compactMonteCarlo(r as never, { detail }));
+        const text = jobOut(done, detail);
         return jobWidget(done, text);
       },
     );
@@ -1132,9 +1131,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       },
       async ({ planId, detail, wait }, extra) => {
         const job = services.sim.startHistorical(planId, {}, actor);
-        return jobOut(await awaitJob(job, wait, extra), (r) =>
-          compactMonteCarlo(r as never, { detail }),
-        );
+        return jobOut(await awaitJob(job, wait, extra), detail);
       },
     );
 
@@ -1146,6 +1143,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
           "2-6 plans against the first (the baseline). Default: outcomes side by side with what differs (explain=true adds why). outcomes=false: the input differences in words only, no simulation (e.g. a branch and its parent). attribute=true, two plans: how much of the outcome gap each edit explains, by metric (successRate runs Monte Carlo as a job).",
         input: {
           planIds: z.array(z.string()).min(2).max(6),
+          includeAnnualTax,
           explain: z.boolean().default(false),
           outcomes: z
             .boolean()
@@ -1161,7 +1159,10 @@ export function createMcpServer(ctx: McpContext): McpServer {
         },
         hint: CALCULATION,
       },
-      async ({ planIds, explain, outcomes, attribute, metric, detail, wait }, extra) => {
+      async (
+        { planIds, includeAnnualTax, explain, outcomes, attribute, metric, detail, wait },
+        extra,
+      ) => {
         const [baseId, ...others] = planIds as [string, ...string[]];
         for (const id of others) assertSameHousehold(baseId, id);
         if (attribute) {
@@ -1175,9 +1176,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
               { metric: "successRate" },
               actor,
             );
-            return jobOut(await awaitJob(job, wait, extra), (r) => ({
-              attribution: compactAttribution(r as never, detail),
-            }));
+            return jobOut(await awaitJob(job, wait, extra), detail);
           }
           const out = await services.sim.explainDifference(baseId, otherId, {
             attribute: true,
@@ -1207,7 +1206,18 @@ export function createMcpServer(ctx: McpContext): McpServer {
             }),
           };
         }
-        const text = services.sim.compare(planIds, explain);
+        const comparison = services.sim.compare(planIds, explain);
+        const text = !includeAnnualTax
+          ? comparison
+          : {
+              ...comparison,
+              plans: comparison.plans.map((p) => ({
+                ...p,
+                annualTaxNominal: annualTax(
+                  services.sim.projection(p.planId, { trace: explain ? "summary" : "off" }).result,
+                ),
+              })),
+            };
         return withWidget(text, () => {
           // The baseline against the first other plan, from the same (cached) projections.
           const [a, b] = text.plans as [(typeof text.plans)[0], (typeof text.plans)[0]];
@@ -1251,7 +1261,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       {
         title: "Audit assumptions",
         description:
-          "Checks for modelling mistakes and weak assumptions (double-counted housing, real/nominal mix-ups, implausible returns, missing late-life care, high early withdrawal rate, penalised withdrawals), most severe first. A finding with a `fix` has ready-made ops: preview_changes, then propose_change_set.",
+          "Flat mode applies across all taxable income, including investment income and taxable gains, without residence or treaty rules. Checks for modelling mistakes and weak assumptions (double-counted housing, real/nominal mix-ups, implausible returns, missing late-life care, high early withdrawal rate, penalised withdrawals), most severe first. A finding with a `fix` has ready-made ops: preview_changes, then propose_change_set.",
         input: { planId, detail },
         hint: { readOnly: true },
       },
@@ -1281,7 +1291,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       async ({ planId, metric, wait }, extra) => {
         if (metric !== "successRate") return services.sim.sensitivity(planId, { metric });
         const job = services.sim.startSensitivity(planId, { metric }, actor);
-        return jobOut(await awaitJob(job, wait, extra), (r) => r);
+        return jobOut(await awaitJob(job, wait, extra));
       },
     );
 
@@ -1389,8 +1399,8 @@ export function createMcpServer(ctx: McpContext): McpServer {
         }
         const job = services.sim.startSolver(kind, planId, body as never, actor);
         const done = await awaitJob(job, wait, extra);
-        const text = jobOut(done, (r) => compactSolver(r as never, detail));
-        return kind === "goal-seek" ? text : jobWidget(done, text);
+        const text = jobOut(done, detail);
+        return jobWidget(done, text);
       },
     );
 
@@ -1432,7 +1442,6 @@ export function createMcpServer(ctx: McpContext): McpServer {
                 wait,
                 extra,
               ),
-              (r) => r,
             ),
     );
 
@@ -1569,6 +1578,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
         input: {
           planId,
           cashYears,
+          includeAnnualTax,
           ops: z
             .array(z.record(z.string(), z.unknown()))
             .min(1)
@@ -1586,7 +1596,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
         },
         hint: { readOnly: true },
       },
-      async ({ planId, ops, templateId, params, cashYears }) => {
+      async ({ planId, ops, templateId, params, cashYears, includeAnnualTax }) => {
         if (!ops === !templateId)
           throw new ApiError(400, "VALIDATION", "Pass either ops or templateId");
         if (templateId) {
@@ -1596,37 +1606,44 @@ export function createMcpServer(ctx: McpContext): McpServer {
             params ?? {},
             cashYears,
           );
-          return withWidget(out, () => {
-            if (!out.before || !out.after || !results) return null;
-            const years = results.before.periods.map((p) => p.year);
-            return widgetBuilders.compare(widgetEnv, {
-              planId,
-              headlinePrefix: out.template.title,
-              beforeLabel: "Current plan",
-              afterLabel: out.template.title,
-              before: numbers(out.before),
-              after: numbers(out.after),
-              beforeRun: results.before,
-              afterRun: results.after,
-              changes: out.changes,
-              ops: out.ops as Record<string, unknown>[],
-              template: {
-                id: templateId,
-                label: out.template.title,
-                params: params ?? {},
-                tweakable: tweakableParams(templateId, params ?? {}, {
-                  firstYear: years[0] ?? 0,
-                  lastYear: years[years.length - 1] ?? 0,
-                }),
-              },
-            });
-          });
+          return withWidget(
+            {
+              ...out,
+              ...(includeAnnualTax && results ? { annualTaxNominal: taxSeries(results) } : {}),
+            },
+            () => {
+              if (!out.before || !out.after || !results) return null;
+              const years = results.before.periods.map((p) => p.year);
+              return widgetBuilders.compare(widgetEnv, {
+                planId,
+                headlinePrefix: out.template.title,
+                beforeLabel: "Current plan",
+                afterLabel: out.template.title,
+                before: numbers(out.before),
+                after: numbers(out.after),
+                beforeRun: results.before,
+                afterRun: results.after,
+                changes: out.changes,
+                ops: out.ops as Record<string, unknown>[],
+                template: {
+                  id: templateId,
+                  label: out.template.title,
+                  params: params ?? {},
+                  tweakable: tweakableParams(templateId, params ?? {}, {
+                    firstYear: years[0] ?? 0,
+                    lastYear: years[years.length - 1] ?? 0,
+                  }),
+                },
+              });
+            },
+          );
         }
         const out = services.sim.preview(planId, parseOps(ops!), true, cashYears);
         const text = {
           planVersion: out.plan.version,
           changes: out.diff.changes.slice(0, 40).map((c) => c.description),
           preview: out.preview,
+          ...(includeAnnualTax && out.results ? { annualTaxNominal: taxSeries(out.results) } : {}),
         };
         return withWidget(text, () =>
           out.preview && out.results
@@ -1727,9 +1744,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
           },
           actor,
         );
-        return jobOut(await awaitJob(job, wait, extra), (r) =>
-          compactStrategies(r as never, detail),
-        );
+        return jobOut(await awaitJob(job, wait, extra), detail);
       },
     );
 
@@ -1781,7 +1796,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       },
       async ({ planId, detail, wait, ...request }, extra) => {
         const job = services.sim.startRothConversionPlan(planId, request, actor);
-        return jobOut(await awaitJob(job, wait, extra), (r) => compactRothPlan(r as never, detail));
+        return jobOut(await awaitJob(job, wait, extra), detail);
       },
     );
 
@@ -1855,7 +1870,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       },
       async ({ planId, detail, wait, ...request }, extra) => {
         const job = services.sim.startOptimisePlan(planId, request, actor);
-        return jobOut(await awaitJob(job, wait, extra), (r) => compactOptimise(r as never, detail));
+        return jobOut(await awaitJob(job, wait, extra), detail);
       },
     );
 
@@ -1870,18 +1885,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       },
       async ({ planId, successRate, wait }, extra) => {
         const job = services.sim.startStrategyMatrix(planId, { successRate }, actor);
-        return jobOut(await awaitJob(job, wait, extra), (r) => {
-          const m = r as {
-            columns: { id: string; label: string; better: string }[];
-            rows: Record<string, unknown>[];
-            best: (string | null)[];
-          };
-          return {
-            columns: m.columns,
-            best: m.best,
-            rows: m.rows.map((x) => ({ ...x, deltas: undefined })),
-          };
-        });
+        return jobOut(await awaitJob(job, wait, extra));
       },
     );
 
@@ -1931,27 +1935,14 @@ export function createMcpServer(ctx: McpContext): McpServer {
           "Status and progress of a calculation started by another tool (Monte Carlo, solver...). Includes the (compact) result once finished. Read-only.",
         input: {
           jobId: z.string(),
+          detail,
           wait: z.number().min(0).max(110).default(0).describe("Seconds to wait for completion."),
         },
         hint: { readOnly: true },
       },
-      async ({ jobId, wait }, extra) => {
+      async ({ jobId, detail, wait }, extra) => {
         const job = await awaitJob(services.jobs.get(jobId), wait, extra);
-        const text = jobOut(job, (r) =>
-          job.kind === "monte-carlo" || job.kind === "historical"
-            ? compactMonteCarlo(r as never, {})
-            : job.kind === "tax-strategy"
-              ? compactStrategies(r as never)
-              : job.kind === "roth-conversion-plan"
-                ? compactRothPlan(r as never)
-                : job.kind === "optimise-plan"
-                  ? compactOptimise(r as never)
-                  : job.kind === "attribution"
-                    ? { attribution: compactAttribution(r as never) }
-                    : SOLVER_KINDS.has(job.kind)
-                      ? compactSolver(r as never)
-                      : r,
-        );
+        const text = jobOut(job, detail);
         // No template of its own, but a finished Monte Carlo or solver job completes a pending widget.
         return jobWidget(job, text);
       },
@@ -1989,7 +1980,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       ...(cs.preview ? { before: cs.preview.before, after: cs.preview.after } : {}),
       next:
         cs.status === "proposed"
-          ? "Show the user the changes and before/after, then call apply_change_set (or discard_change_set)."
+          ? "Show the changes and before/after in chat. Wait for approval before apply_change_set (or discard_change_set if declined)."
           : undefined,
     });
     /** `readable`, with the review widget built from the same change set. */
@@ -2026,7 +2017,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
               })),
             }
           : {}),
-        next: "Show the user the changes and each plan's before/after, then apply_change_set with this groupId (or discard_change_set).",
+        next: "Show each plan’s changes and before/after together in chat. Wait for approval before apply_change_set with this groupId (or discard_change_set if declined).",
       };
     };
     const optionalId = (d: string) => z.string().optional().describe(d);
@@ -2244,13 +2235,18 @@ export function createMcpServer(ctx: McpContext): McpServer {
       {
         title: "Update account balances",
         description:
-          "Today's balances for many items in one call, each in its own currency: accounts, real-asset values, mortgage/loan balances and debts (all or nothing: an unknown id changes nothing). A mortgage is its real asset's loan: realAssets[].loanBalance, or the asset id in debts. Records a progress snapshot unless recordSnapshot=false. Touches no plan. Past balances: preview_balance_history_import.",
+          "Today's balances for many items in one call, each in its own currency: accounts, real-asset values, mortgage/loan balances and debts (all or nothing: an unknown id changes nothing). A mortgage is its real asset's loan: realAssets[].loanBalance, or the asset id in debts. An automatic snapshot preserves any explicit record for today. Set recordSnapshot=false to skip it. Touches no plan. Past balances: preview_balance_history_import.",
         input: {
           householdId,
           accounts: z
             .array(
               z.object({
                 accountId: z.string(),
+                currency: z
+                  .string()
+                  .regex(/^[A-Z]{3}$/)
+                  .optional()
+                  .describe("Account currency, checked against the account."),
                 balance: z.number(),
                 costBasis: z.number().min(0).optional(),
               }),
@@ -2405,7 +2401,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       {
         title: "Apply a balance-history import",
         description:
-          "Write a balance-history import atomically (same arguments as preview_balance_history_import, which you must run first and show the user). Repeating it changes nothing. Errors change nothing and list dates, keys and cell references.",
+          "Use each account’s own currency for balances and household currency for totals. Write a balance-history import atomically (same arguments as preview_balance_history_import, which you must run first and show the user). Repeating it changes nothing. Errors change nothing and list dates, keys and cell references.",
         input: historyInput,
         hint: { readOnly: false, idempotent: true, destructive: true },
       },
@@ -2968,7 +2964,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
       {
         title: "Display a final result",
         description:
-          "One final view. Pass original arguments, or get_job with {jobId} for Monte Carlo and solvers. Other sources recalculate.",
+          "Optional final chart or comparison. Skip for simple answers, progress and approvals. Use get_job with {jobId} after success or original arguments to recalculate.",
         input: { source: z.enum(DISPLAY_SOURCES), arguments: z.record(z.string(), z.unknown()) },
         hint: { readOnly: true },
       },
@@ -2980,7 +2976,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
           throw new ApiError(
             400,
             "VALIDATION",
-            "This result has no interactive view. Check job type and status.",
+            "No interactive view. For running jobs, wait for get_job to succeed. Only Monte Carlo and supported solver jobs have views.",
           );
         return result;
       },

@@ -16,7 +16,7 @@
 #
 # ------------------------------------------------------------------------------------------ base
 # Pinned by digest; Dependabot (docker ecosystem) moves the tag and digest together.
-FROM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS base
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS base
 ENV PNPM_HOME=/pnpm \
     PATH=/pnpm:$PATH \
     CI=true
@@ -93,7 +93,7 @@ RUN --mount=type=secret,id=posthog_cli_api_key \
 RUN pnpm --filter @glideworth/api deploy --prod --legacy /deploy
 
 # ------------------------------------------------------------------------------------- runtime
-FROM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS runtime
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS runtime
 # The port is the server's default (8787) and is not set here, so a GLIDEWORTH_API_PORT or a pre-rename
 # CAIRN_API_PORT given at `docker run` time is honoured either way.
 # GLIDEWORTH_DATA_DIR, not GLIDEWORTH_DB_PATH: self-host keeps /data/glideworth.db (or an existing

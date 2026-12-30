@@ -1,5 +1,4 @@
 import {
-  ACCOUNT_TYPE_INFO,
   Account,
   type Actor,
   CurrentFinances,
@@ -10,6 +9,8 @@ import {
   type FxRateInput,
   financeNames,
   fxPairKey,
+  fxRateTo,
+  CurrencyCode,
   fxRateIssues,
   type GlideworthDocument,
   Household,
@@ -21,6 +22,7 @@ import {
   type ProgressSnapshotInput,
   RealAsset,
   SCHEMA_VERSION,
+  snapshotOfFinances,
 } from "@glideworth/core";
 import {
   type HistoryIssue,
@@ -33,7 +35,6 @@ import { and, asc, desc, eq, gte, lte } from "drizzle-orm";
 import { z } from "zod";
 import { households, plans, progressSnapshots } from "../db/schema.js";
 import { ApiError, conflict, notFound } from "../errors.js";
-import { baseConverter } from "../fx.js";
 import { clone, mergePatch, newId, nowIso } from "../util.js";
 import type { ServiceCtx } from "./context.js";
 import type { BalanceHistoryImportResult } from "./history.js";
@@ -72,7 +73,12 @@ export const BalanceUpdate = z
       .array(
         z.object({
           accountId: z.string().min(1).max(64),
-          balance: z.number().describe("New balance in major currency units."),
+          balance: z
+            .number()
+            .describe(
+              "New balance in the account's own currency, never converted to the household currency.",
+            ),
+          currency: CurrencyCode.optional(),
           costBasis: z.number().min(0).optional(),
           contributionBasis: z.number().min(0).optional(),
         }),
@@ -115,7 +121,7 @@ export const BalanceUpdate = z
       .boolean()
       .optional()
       .describe(
-        "Record a progress snapshot of the new state. Default: follows settings.autoProgressSnapshots.",
+        "Refresh today's automatic snapshot, preserving an explicit record. Defaults to settings.autoProgressSnapshots.",
       ),
     snapshotNote: z.string().max(500).optional(),
   })
@@ -151,61 +157,19 @@ export const SnapshotCreate = z
   .meta({ id: "SnapshotCreate" });
 export type SnapshotCreate = z.infer<typeof SnapshotCreate>;
 
-/** Build a progress snapshot from CurrentFinances (used for "record now" and auto-snapshots). */
-export function snapshotFromFinances(
-  householdId: string,
-  finances: CurrentFinances,
+/** A progress snapshot of a household's current finances (used for "record now" and auto-snapshots). */
+function snapshotNow(
+  { household, finances }: Pick<HouseholdRecord, "household" | "finances">,
   date: string,
   source: ProgressSnapshot["source"],
   note?: string,
-  baseCurrency?: string,
 ): ProgressSnapshotInput {
-  // Foreign-currency items are converted to the household currency (no-op for a single-currency household).
-  const base = baseCurrency ?? "";
-  const fx = baseConverter(finances, base);
-  const conv = (v: number, c: string | undefined) => (base ? fx.convert(v, c) : v);
-  const byCategory: Record<string, number> = {};
-  let assets = 0;
-  let liabilities = 0;
-  for (const a of finances.accounts) {
-    if (a.archived) continue;
-    const cat = ACCOUNT_TYPE_INFO[a.type].drawdown;
-    const bal = conv(a.balance, a.currency);
-    byCategory[cat] = (byCategory[cat] ?? 0) + bal;
-    assets += bal;
-  }
-  let realAssetValue = 0;
-  let loans = 0;
-  for (const r of finances.realAssets) {
-    if (r.archived) continue;
-    realAssetValue += conv(r.currentValue, r.currency);
-    loans += conv(r.loan?.balance ?? 0, r.currency);
-  }
-  if (realAssetValue) byCategory["real-assets"] = realAssetValue;
-  assets += realAssetValue;
-  let debt = 0;
-  for (const d of finances.debts) if (!d.archived) debt += conv(d.balance, d.currency);
-  liabilities = debt + loans;
-  if (debt) byCategory.debt = debt;
-  if (loans) byCategory.loans = loans;
   return {
     id: newId("snap"),
-    householdId,
+    householdId: household.id,
     date,
     source,
-    netWorth: assets - liabilities,
-    assets,
-    liabilities,
-    byCategory,
-    accounts: finances.accounts
-      .filter((a) => !a.archived)
-      .map((a) => ({ accountId: a.id, balance: a.balance })),
-    realAssets: finances.realAssets
-      .filter((r) => !r.archived)
-      .map((r) => ({ assetId: r.id, value: r.currentValue, loanBalance: r.loan?.balance ?? 0 })),
-    debts: finances.debts
-      .filter((d) => !d.archived)
-      .map((d) => ({ debtId: d.id, balance: d.balance })),
+    ...snapshotOfFinances(finances, household),
     ...(note ? { note } : {}),
   };
 }
@@ -495,12 +459,7 @@ export class HouseholdsService {
     const moved = balanceFingerprint(cur.finances) !== balanceFingerprint(record.finances);
     const want = opts.recordSnapshot ?? (moved && this.autoSnapshotsEnabled());
     const snapshot = want
-      ? this.upsertDailyAutoSnapshot(
-          id,
-          record.finances,
-          opts.snapshotNote,
-          opts.recordSnapshot === true,
-        )
+      ? this.upsertDailyAutoSnapshot(id, record.finances, opts.snapshotNote)
       : null;
     return { record, snapshot };
   }
@@ -512,27 +471,17 @@ export class HouseholdsService {
   /**
    * The once-a-day automatic snapshot. Updates today's `auto` snapshot in place (same id, so history
    * does not churn and `snapshot.created` fires once). A manual/api/import snapshot already dated
-   * today is the user's own record, so an implicit auto-snapshot leaves it alone (returns null)
-   * unless `explicit` (the caller asked for one).
+   * today is the user's own record, so an implicit auto-snapshot leaves it alone (returns null).
    */
   private upsertDailyAutoSnapshot(
     householdId: string,
     finances: CurrentFinances,
     note: string | undefined,
-    explicit: boolean,
   ): ProgressSnapshot | null {
     const date = nowIso().slice(0, 10);
-    const today = this.listSnapshots(householdId, { from: date, to: date });
-    const existing = today.find((s) => s.source === "auto");
-    if (!existing && !explicit && today.length > 0) return null;
-    const fresh = snapshotFromFinances(
-      householdId,
-      finances,
-      date,
-      "auto",
-      note,
-      this.get(householdId).household.currency,
-    );
+    const existing = this.snapshotOn(householdId, date);
+    if (existing && existing.source !== "auto") return null;
+    const fresh = snapshotNow({ ...this.get(householdId), finances }, date, "auto", note);
     if (!existing) return this.addSnapshot(fresh);
     const next = ProgressSnapshot.parse({
       ...fresh,
@@ -542,7 +491,7 @@ export class HouseholdsService {
     });
     this.db
       .update(progressSnapshots)
-      .set({ date: next.date, body: next })
+      .set({ date: next.date, body: next, schemaVersion: SCHEMA_VERSION })
       .where(eq(progressSnapshots.id, existing.id))
       .run();
     this.ctx.events.publish("snapshot.updated", {
@@ -579,7 +528,7 @@ export class HouseholdsService {
     const moved = balanceFingerprint(cur.finances) !== balanceFingerprint(record.finances);
     const snapshot =
       moved && this.autoSnapshotsEnabled()
-        ? this.upsertDailyAutoSnapshot(id, record.finances, undefined, false)
+        ? this.upsertDailyAutoSnapshot(id, record.finances, undefined)
         : null;
     return { record, snapshot };
   }
@@ -776,6 +725,9 @@ export class HouseholdsService {
 
   /** The integration use case: a budgeting tool pushes balances for many accounts in one call. */
   updateBalances(id: string, u: BalanceUpdate, expected: number | undefined, actor: Actor) {
+    const baseCurrency = u.accounts.some((a) => a.currency)
+      ? this.get(id).household.currency
+      : undefined;
     const unknown: string[] = [];
     const out = this.mutateFinances(
       id,
@@ -786,6 +738,12 @@ export class HouseholdsService {
             unknown.push(b.accountId);
             continue;
           }
+          if (b.currency && b.currency !== (a.currency ?? baseCurrency))
+            throw new ApiError(
+              422,
+              "VALIDATION",
+              `Expected the native currency for account ${a.id}`,
+            );
           a.balance = b.balance;
           if (b.costBasis !== undefined) a.costBasis = b.costBasis;
           if (b.contributionBasis !== undefined) a.contributionBasis = b.contributionBasis;
@@ -939,17 +897,59 @@ export class HouseholdsService {
     return this.rowToSnapshot(row.body);
   }
 
-  addSnapshot(input: unknown, opts: { silent?: boolean } = {}): ProgressSnapshot {
+  private snapshotNormalizer(householdId: string, restore = false) {
+    const { household, finances } = this.get(householdId);
+    const accounts = new Map(finances.accounts.map((a) => [a.id, a]));
+    return (snap: ProgressSnapshot) => {
+      const seen = new Set<string>();
+      for (const point of snap.accounts) {
+        if (seen.has(point.accountId))
+          throw new ApiError(422, "VALIDATION", "Duplicate account in snapshot");
+        seen.add(point.accountId);
+        const account = accounts.get(point.accountId);
+        // A document can include balances from before an account was converted or deleted.
+        if (!account || (restore && point.currency)) continue;
+        const currency = account.currency ?? household.currency;
+        if (point.currency && point.currency !== currency)
+          throw new ApiError(422, "VALIDATION", `Expected ${currency} for ${account.name}`);
+        point.currency = currency;
+        point.rateToBase =
+          currency === household.currency
+            ? 1
+            : (point.rateToBase ??
+              fxRateTo(finances.fxRates, currency, household.currency) ??
+              undefined);
+      }
+    };
+  }
+
+  private snapshotOn(householdId: string, date: string) {
+    const row = this.db
+      .select()
+      .from(progressSnapshots)
+      .where(and(eq(progressSnapshots.householdId, householdId), eq(progressSnapshots.date, date)))
+      .get();
+    return row ? this.rowToSnapshot(row.body) : undefined;
+  }
+
+  private addSnapshot(
+    input: unknown,
+    opts: { silent?: boolean; normalize?: (snap: ProgressSnapshot) => void } = {},
+  ): ProgressSnapshot {
     const snap = ProgressSnapshot.parse({ ...(input as object), createdAt: nowIso() });
-    this.get(snap.householdId);
+    (opts.normalize ?? this.snapshotNormalizer(snap.householdId))(snap);
+    const existing = this.snapshotOn(snap.householdId, snap.date);
+    if (existing && snap.source === "auto" && existing.source !== "auto") return existing;
     if (
       this.db
         .select({ id: progressSnapshots.id })
         .from(progressSnapshots)
         .where(eq(progressSnapshots.id, snap.id))
-        .get()
+        .get() &&
+      existing?.id !== snap.id
     )
       throw conflict(`snapshot '${snap.id}' already exists`);
+    if (existing) snap.id = existing.id;
     this.db
       .insert(progressSnapshots)
       .values({
@@ -959,9 +959,13 @@ export class HouseholdsService {
         schemaVersion: SCHEMA_VERSION,
         body: snap,
       })
+      .onConflictDoUpdate({
+        target: [progressSnapshots.householdId, progressSnapshots.date],
+        set: { body: snap, schemaVersion: SCHEMA_VERSION },
+      })
       .run();
     if (!opts.silent)
-      this.ctx.events.publish("snapshot.created", {
+      this.ctx.events.publish(existing ? "snapshot.updated" : "snapshot.created", {
         snapshotId: snap.id,
         householdId: snap.householdId,
         date: snap.date,
@@ -981,19 +985,9 @@ export class HouseholdsService {
     opts: { date?: string; note?: string; source?: ProgressSnapshot["source"] } = {},
     _actor?: Actor,
   ): ProgressSnapshot {
-    const { finances } = this.get(householdId);
     const date = opts.date ?? nowIso().slice(0, 10);
     const source = opts.source ?? "api";
-    return this.addSnapshot(
-      snapshotFromFinances(
-        householdId,
-        finances,
-        date,
-        source,
-        opts.note,
-        this.get(householdId).household.currency,
-      ),
-    );
+    return this.addSnapshot(snapshotNow(this.get(householdId), date, source, opts.note));
   }
 
   updateSnapshot(
@@ -1010,9 +1004,12 @@ export class HouseholdsService {
       householdId,
       createdAt: cur.createdAt,
     });
+    this.snapshotNormalizer(householdId)(next);
+    if (next.date !== cur.date && this.snapshotOn(householdId, next.date))
+      throw conflict("Another snapshot already exists on this date");
     this.db
       .update(progressSnapshots)
-      .set({ date: next.date, body: next })
+      .set({ date: next.date, body: next, schemaVersion: SCHEMA_VERSION })
       .where(eq(progressSnapshots.id, snapId))
       .run();
     return next;
@@ -1023,36 +1020,41 @@ export class HouseholdsService {
     this.db.delete(progressSnapshots).where(eq(progressSnapshots.id, snapId)).run();
   }
 
-  /** Bulk import (backfill history). `onConflict` decides what happens when an id already exists. */
+  /** Bulk import (backfill history). `onConflict` applies to both ids and household dates. */
   bulkImportSnapshots(
     householdId: string,
     items: SnapshotCreate[],
     onConflict: "skip" | "replace" | "error",
+    restore = false,
   ) {
-    this.get(householdId);
+    const normalize = this.snapshotNormalizer(householdId, restore);
     const result = { created: 0, replaced: 0, skipped: 0 };
     this.db.transaction(() => {
       for (const item of items) {
-        const id = item.id ?? newId("snap");
+        const sameDay = this.snapshotOn(householdId, item.date);
+        if (sameDay && item.source === "auto" && sameDay.source !== "auto") {
+          result.skipped++;
+          continue;
+        }
+        const id = item.id ?? sameDay?.id ?? newId("snap");
         const exists = this.db
-          .select({ id: progressSnapshots.id })
+          .select()
           .from(progressSnapshots)
           .where(eq(progressSnapshots.id, id))
           .get();
-        if (exists) {
+        if (exists || sameDay) {
           if (onConflict === "error") throw conflict(`snapshot '${id}' already exists`);
           if (onConflict === "skip") {
             result.skipped++;
             continue;
           }
-          this.db.delete(progressSnapshots).where(eq(progressSnapshots.id, id)).run();
+          if (exists && (exists.householdId !== householdId || (sameDay && sameDay.id !== id)))
+            throw conflict("Snapshot id conflicts with another record");
+          if (exists && !sameDay)
+            this.db.delete(progressSnapshots).where(eq(progressSnapshots.id, id)).run();
           result.replaced++;
         } else result.created++;
-        const snap = ProgressSnapshot.parse({ ...item, id, householdId, createdAt: nowIso() });
-        this.db
-          .insert(progressSnapshots)
-          .values({ id, householdId, date: snap.date, schemaVersion: SCHEMA_VERSION, body: snap })
-          .run();
+        this.addSnapshot({ ...item, id, householdId }, { silent: true, normalize });
       }
     });
     return result;
@@ -1149,7 +1151,7 @@ export class HouseholdsService {
         const snap = ProgressSnapshot.parse({ ...u, householdId });
         this.db
           .update(progressSnapshots)
-          .set({ date: snap.date, body: snap })
+          .set({ date: snap.date, body: snap, schemaVersion: SCHEMA_VERSION })
           .where(
             and(eq(progressSnapshots.id, snap.id), eq(progressSnapshots.householdId, householdId)),
           )
@@ -1250,11 +1252,8 @@ export class HouseholdsService {
         // Branch lineage is restored as stored (the body is already materialised).
         this.plans.insertImported(p, actor);
       }
-      for (const s of doc.progress) {
-        if (mode === "merge")
-          this.db.delete(progressSnapshots).where(eq(progressSnapshots.id, s.id)).run();
-        this.addSnapshot({ ...s, householdId: hid }, { silent: true });
-      }
+      if (doc.progress.length)
+        this.bulkImportSnapshots(hid, doc.progress, mode === "merge" ? "replace" : "error", true);
       if (mode !== "merge") this.settings.put(doc.settings);
     });
     return doc;

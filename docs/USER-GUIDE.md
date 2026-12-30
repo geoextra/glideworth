@@ -6,6 +6,26 @@ does not do. It is a planning tool, not financial, tax or legal advice.
 
 ## 1. Concepts
 
+**Try with my numbers.** Open `/try` without signing in. Choose your country and region, enter your age,
+investments, annual pay before tax and monthly spending, then move the retirement age. The first shortfall
+is the first year the projection cannot pay every bill. If everything is covered, check the balance at the
+age you chose to plan until. These are today’s values under steady returns. Markets can turn out differently.
+
+The estimate assumes one person with a birthday this month, one taxable account, no built-in pension
+income and spending that keeps pace with inflation. It invests what is left after tax and spending.
+Choose **How this estimate works** to check the assumptions. You can add a partner, pensions, property
+and debts in the planner.
+
+The calculation runs in this tab. Continuing keeps your inputs in this browser for review for 24 hours.
+If you sign up, confirm your email in the same browser and choose **Review my estimate**. Use **Back** to
+edit the earlier answers. **Create my plan** saves the plan and clears the draft. An existing household
+requires a separate replacement confirmation. **Forget estimate** removes the draft without creating a plan.
+
+**Starting from a calculator.** Follow the planner link on a free calculator and confirm your email in the
+same browser. Review which inputs map to guided setup and which are only shown for reference. Check your
+tax residence, dates and account types before you finish. A calculator’s assumptions can differ from the
+planner’s, so the two results may differ.
+
 **Household.** The people you plan for (one, or two for a couple), their birth months, where they live and
 the currency. Dependents (children, people you support) are separate from the people.
 
@@ -37,6 +57,19 @@ plan that stores only its differences from a parent and follows the parent when 
 **main plan**: the one the dashboard and every summary show. You can archive any other plan (it is kept with
 its history and hidden from the lists); to archive the main plan, make another plan main first. The web app, the
 API (`409 MAIN_PLAN`) and the assistant tools all refuse to archive the main plan.
+
+**What would one more year of work buy me?** On the dashboard, choose **Compare options** to test
+retiring a year earlier, as planned or a year later. Your pay must end at the retirement milestone.
+Anything else tied to the same milestone moves with it. Items set to fixed dates stay put.
+
+Each option faces the same market scenarios. Check how often every year is funded, how often essentials
+fall short in weak markets and the median savings left. The monthly spending estimate compares how much
+extra spending each retirement date could support while covering at least as many scenarios as the
+current plan. If you have optional expenses, you can also see how often a flexible budget would require
+cuts and how long those cuts could last.
+
+Choose **Preview** to check the change before saving it as a separate branch. The original plan stays
+unchanged. The extra monthly spending is an estimate and is never added to the branch automatically.
 
 **Milestones.** Named moments the plan hangs things on: "Retirement" (say, at age 60), "Mortgage paid off",
 "Life expectancy", "Financial independence" (say, when investments reach 25 times your spending). A milestone
@@ -118,6 +151,12 @@ use the arrow keys, to read a year, and click (or press Enter) to open it. The y
 year, each person's age, money in, spending, tax and what you have; **Columns** adds any other column and **CSV**
 downloads it. Simple and Detailed remember their columns separately. The chart type, series, axis, patterns,
 Annualised and the other zoom ranges are in Detailed.
+
+**Net worth breakdown.** The stacked chart groups balances by account type. Retirement accounts can include
+both traditional and Roth accounts. Savings and investments include brokerage accounts, ISAs and workplace
+savings schemes such as DEWS. Generic accounts with only a tax designation appear under Other accounts.
+These groups say nothing about tax due. Choose **By tax treatment** in Detailed view to see the plan's tax
+classifications.
 
 **The dashboard in Simple view.** The dashboard opens with one sentence from the same figures as Results: when you
 stop working and how long your money lasts ("You can stop working in 2041, and your money lasts to age 94"; for a
@@ -631,7 +670,7 @@ A household that holds nothing abroad sees none of this except the country field
   - _Everywhere:_ gains are realised pro rata to cost basis and treated as long-term; losses are never
     realised, so there is no loss relief.
 - **Germany, the Netherlands, France, Spain, Israel, Ireland and New Zealand are estimated at a basic
-  level.** Tax years: Germany, Netherlands, Israel and Ireland 2026; New Zealand 2026-27; France uses the
+  level.** Tax years: Germany, Israel and Ireland 2026; the Netherlands 2026 and 2027; New Zealand 2026-27; France uses the
   2026 finance law (which taxes 2025 income, the latest enacted barème) with 2026 social rates; Spain uses
   the 2025 income-tax scales (the latest the tax agency has published) with 2026 social security. Each
   country's full list of simplifications is shown with its tax results; the main ones are:
@@ -639,7 +678,7 @@ A household that holds nothing abroad sees none of this except the country field
     no Kindergeld / child-allowance comparison; investments assumed to be equity funds (30% partial
     exemption, switchable) and no Vorabpauschale; Riester allowance not modelled; tax not rounded to
     whole euros; self-employed pay no social contributions.
-  - _Netherlands:_ box 3 uses the 2026 deemed returns (provisional savings and debt rates) without the
+  - _Netherlands:_ box 3 uses the 2026 and 2027 deemed returns (provisional savings and debt rates) without the
     actual-return counter-evidence route; savings, taxable investments (with investment property) and debts
     other than the main-home mortgage come from your accounts, pensions excluded; pension contributions are deducted without checking
     the jaarruimte; no mortgage-interest or own-home rules; box 2 only for income you tag as such.

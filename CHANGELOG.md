@@ -8,6 +8,21 @@ listing every commit. Product news for people using the hosted service is on
 
 ## Unreleased
 
+- **Taxes page: bands and marginal rates match the projection.** The page rebuilt each year's tax input from the
+  results and left out deductions, wealth, planned accounts and changes of filing status, so its bands and
+  marginal rates could be well off the tax the plan pays. They now come from the projection's own input
+  (`projectedTaxYears` in core), and the "treat band amounts as approximate" note is gone.
+
+- **One net worth everywhere.** The dashboard, Finances, Progress, check-ins, snapshots, reports and MCP totals now
+  add up current finances the same way (`financesPosition` in core). Updating balances, the projection line on
+  Progress and report totals convert foreign currencies; the dashboard no longer counts archived items; what counts
+  as liquid follows the projection's own access rules. **A holding in a currency with no exchange rate is left out
+  of every total and named**; the API and MCP used to count it one for one (`missingFxRates` still lists it).
+
+- **MCP: a polled result matches a waited-for one.** `get_job` takes `detail`, so a calculation asked for in full
+  can still be read in full when it outlasts `wait`, and it returns a strategy matrix without the row deltas, as
+  `strategy_matrix` does.
+
 - **Breaking (MCP): 79 tools become 61.** Tools that answered the same question are merged; the old names are gone.
   `list_accounts` and `list_fx_rates` → `get_household` (`includeArchived`); `unset_fx_rate` → `set_fx_rate` with
   `rate: null`; `list_change_sets` → `get_change_set` without an id; `explain_years` → `explain_year` without

@@ -31,8 +31,8 @@ If you need to install Glideworth or connect it to an assistant, stop and follow
 ## Start here
 
 Call `get_plan_summary` first. One call returns the plan (milestones, income, expenses, flows, each with its
-id), the household's finances today (accounts, net worth, converted into the household currency; any currency
-without a rate is listed in `missingFxRates`) and the deterministic outcome (`success`,
+id), the household's finances today (accounts, net worth, converted into the household currency; items in a
+currency without a rate are left out and it is listed in `missingFxRates`) and the deterministic outcome (`success`,
 `depletionYear`, `endNetWorthReal`, `retirementYear`, `financialIndependence`, milestone dates and a five-yearly
 table). `planId` defaults to the main plan and `householdId` to the only household.
 
@@ -58,10 +58,19 @@ the criteria. Total net worth includes home equity. The FI result can also come 
 The cash window starts at plan start and defaults to five years. For Monte Carlo, report the share reaching
 the milestone alongside timing percentiles, which cover only trials reaching it.
 
-Keep intermediate calculations quiet. In MCP Apps hosts, call `display_result` once for the chosen final view.
-Use `{"source":"get_job","arguments":{"jobId":"..."}}` for Monte Carlo and solver jobs. For a selected scenario
-use `preview_changes` as the source with its plan ID and ops. Deterministic views recalculate the current plan.
-Proposals already show a review. Leave widgetData unset.
+Answer in chat by default. A number, explanation, progress update or confirmation rarely needs a widget.
+In MCP Apps hosts, use `display_result` at most once when the user wants a visual or can learn something
+by exploring it. For example, show a spending trajectory to explain when funds run short, or let the user
+adjust a retirement date. Give the main takeaway in text so the answer works without the widget.
+
+Keep searches, previews and polling quiet. For Monte Carlo and solver jobs, wait for `get_job` to succeed,
+then use `{"source":"get_job","arguments":{"jobId":"..."}}` if a visual helps. For an adjustable what-if,
+use `preview_changes` with its plan ID, template and parameters. Deterministic views recalculate the
+current plan. Leave widgetData unset.
+
+Keep approvals in the conversation. Summarise the changes and outcomes for all affected plans together,
+ask what to apply and wait. A user who selects “Review changes” inside a widget can decide there. If
+they already acted, check `get_change_set` and report the result without repeating the action.
 
 ## Units
 
@@ -121,7 +130,8 @@ The deterministic projection itself is `simulate_plan`. Monte Carlo uses a fixed
 runs agree and are cached.
 
 **Long jobs.** Monte Carlo, the solvers, `optimise_plan`, guardrails, tax strategy and sensitivity wait up to `wait` seconds
-(default 30). If the result is not ready they return a `jobId`; call `get_job` with that id and `wait: 60`.
+(default 30). If the result is not ready they return a `jobId`; call `get_job` with that id and `wait: 60`
+(and `detail: "full"` if you want everything).
 Fewer `trials` make a run faster and noisier.
 
 **Output size.** Tools return compact JSON. Pass `detail: "full"` only when you need everything.
@@ -198,6 +208,17 @@ the item's currency at the household's FX rates (`set_fx_rate` first). An `updat
 the item and leaves its amounts as they were; the result's `warnings` names them, and any plan settings to review.
 Something a plan still uses cannot be removed: archive it (`update` with `{"archived": true}`) or change the plan
 first.
+
+Enter nominal account balances in the account’s own currency. Use `balance` from `get_household`, never
+`balanceInBase`. Send `currency` with an account update or `currencies` keyed like `values` on a mapped
+history row to check the units. Review any `history.currency.converted` warning before applying an import.
+Totals use household currency. History uses the rate saved on the date, falling back to the household rate
+when no quote was recorded. Each day has one snapshot. Explicit records take priority over automatic ones.
+
+New plans use residence estimates where a preset is available. Flat mode applies across all taxable income,
+including investment income and taxable gains, without residence or treaty rules. Check `audit_plan` and
+use `includeAnnualTax: true` in `preview_changes` or `compare_plans` to see `annualTaxNominal` pairs of
+year and tax in household currency.
 
 When a `run_monte_carlo` result has `returnsAdjustment`, the run used US market history shifted to the plan's own
 assumed returns (the default for new plans outside the US). Its `headline` already ends with the label; if you
